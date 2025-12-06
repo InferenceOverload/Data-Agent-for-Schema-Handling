@@ -1,0 +1,9 @@
+{
+  "account": "YOUR_ACCOUNT",
+  "user": "YOUR_USER",
+  "private_key_path": "~/.snowflake/rsa_key.p8",
+  "role": "ACCOUNTADMIN",
+  "warehouse": "DE_AGENT_WH",
+  "database": "DE_AGENT_DEMO",
+  "schema": "STAGE"
+}

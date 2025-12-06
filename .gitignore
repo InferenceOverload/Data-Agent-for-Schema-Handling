@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Environment variables
+.env
+*.env
+
+# Snowflake
+config/snowflake_config.json
+*.p8
+*.pub
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# AWS
+.aws/
+
+# Claude Code
+.claude/
+
+# Generated outputs (keep structure, ignore contents)
+generated_code/**/*.sql
+generated_code/**/*.json
+!generated_code/README.md
+
+# Output files from runs
+discovery_output.json
+procedure_impact_analysis.json

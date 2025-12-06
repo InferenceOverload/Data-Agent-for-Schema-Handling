@@ -1,0 +1,688 @@
+{
+  "metadata": {
+    "change_id": "CHG-2024-001",
+    "requested_by": "Claims Analytics Team",
+    "request_date": "2024-12-06",
+    "priority": "high",
+    "description": "Add telematics data, prior claims count, and investigator assignment to claims pipeline",
+    "business_justification": "Enable IoT-based fraud detection, risk scoring based on claim history, and automated investigator assignment for flagged claims",
+    "dependencies": []
+  },
+
+  "columns": [
+    {
+      "column_name": "telematics_data",
+      "operation": "ADD",
+      "data_type": "VARIANT",
+      "nullable": true,
+      "default_value": "NULL",
+      "description": "IoT data from connected vehicles including GPS, speed, acceleration, and impact data at time of loss. Used for fraud detection and claim validation.",
+
+      "layer_lineage": {
+        "stage": {
+          "include": true,
+          "source_column": "telematics_json",
+          "parsing_logic": "-- Raw JSON comes from source system as string, stored as VARIANT\nTRY_PARSE_JSON(telematics_json) AS telematics_data"
+        },
+        "domain": {
+          "include": true,
+          "transformation": "-- Pass through from STAGE, extract key fields for validation\nstg.telematics_data",
+          "scd_tracking": true
+        },
+        "domain_enriched": {
+          "include": true,
+          "enrichment_source": null,
+          "join_condition": null,
+          "derived_columns": [
+            {
+              "name": "telematics_impact_severity",
+              "expression": "CASE\n    WHEN src.telematics_data:impact_force_g::FLOAT > 50 THEN 'Severe'\n    WHEN src.telematics_data:impact_force_g::FLOAT > 25 THEN 'Moderate'\n    WHEN src.telematics_data:impact_force_g::FLOAT > 10 THEN 'Minor'\n    WHEN src.telematics_data:impact_force_g::FLOAT IS NOT NULL THEN 'Minimal'\n    ELSE 'Unknown'\nEND",
+              "description": "Categorized impact severity based on G-force data"
+            },
+            {
+              "name": "telematics_speed_at_impact",
+              "expression": "src.telematics_data:speed_mph::NUMBER(5,1)",
+              "description": "Vehicle speed in MPH at time of impact"
+            },
+            {
+              "name": "telematics_location_lat",
+              "expression": "src.telematics_data:gps.latitude::FLOAT",
+              "description": "GPS latitude at time of incident"
+            },
+            {
+              "name": "telematics_location_lon",
+              "expression": "src.telematics_data:gps.longitude::FLOAT",
+              "description": "GPS longitude at time of incident"
+            },
+            {
+              "name": "telematics_data_available",
+              "expression": "CASE WHEN src.telematics_data IS NOT NULL THEN TRUE ELSE FALSE END",
+              "description": "Flag indicating whether telematics data exists for this claim"
+            }
+          ]
+        },
+        "product": {
+          "include_current_state": true,
+          "include_analytics": true,
+          "aggregation_logic": "SUM(CASE WHEN telematics_data_available = TRUE THEN 1 ELSE 0 END) AS claims_with_telematics"
+        }
+      },
+
+      "validation": {
+        "not_null_check": false,
+        "custom_rule": "-- If telematics_data exists, it must have required fields\ntelematics_data IS NULL OR (\n    telematics_data:timestamp IS NOT NULL AND\n    telematics_data:device_id IS NOT NULL\n)"
+      },
+
+      "business_rules": [
+        {
+          "rule_name": "Telematics Discrepancy Flag",
+          "condition": "telematics_data IS NOT NULL AND telematics_data:speed_mph::NUMBER > 100 AND claim_type = 'AUTO'",
+          "action": "SET fraud_flag = TRUE, fraud_reason = 'Excessive speed at impact'",
+          "priority": 1
+        },
+        {
+          "rule_name": "Telematics Location Mismatch",
+          "condition": "telematics_data IS NOT NULL AND telematics_data:gps IS NOT NULL AND loss_location NOT LIKE '%' || telematics_data:gps.city::VARCHAR || '%'",
+          "action": "SET complexity_score = complexity_score + 2, notes = CONCAT(notes, ' | Location mismatch detected')",
+          "priority": 2
+        }
+      ]
+    },
+
+    {
+      "column_name": "prior_claims_count",
+      "operation": "ADD",
+      "data_type": "NUMBER(5,0)",
+      "nullable": false,
+      "default_value": "0",
+      "description": "Total number of claims filed by this customer in the past 3 years. Used for risk scoring and fraud detection.",
+
+      "layer_lineage": {
+        "stage": {
+          "include": false,
+          "source_column": null,
+          "parsing_logic": "-- Not in STAGE - derived in stored procedure"
+        },
+        "domain": {
+          "include": true,
+          "transformation": "-- Calculated in SP_PROCESS_CLAIMS from existing claim history\n(\n    SELECT COUNT(*)\n    FROM DOMAIN.CLAIMS hist\n    WHERE hist.customer_id = stg.customer_id\n      AND hist.claim_id != stg.claim_id\n      AND hist.claim_date >= DATEADD(YEAR, -3, stg.claim_date)\n      AND hist.is_current = TRUE\n)",
+          "scd_tracking": false
+        },
+        "domain_enriched": {
+          "include": true,
+          "enrichment_source": null,
+          "join_condition": null,
+          "derived_columns": [
+            {
+              "name": "prior_claims_risk_level",
+              "expression": "CASE\n    WHEN src.prior_claims_count >= 5 THEN 'Very High'\n    WHEN src.prior_claims_count >= 3 THEN 'High'\n    WHEN src.prior_claims_count >= 2 THEN 'Moderate'\n    WHEN src.prior_claims_count = 1 THEN 'Low'\n    ELSE 'First Claim'\nEND",
+              "description": "Risk categorization based on claim frequency"
+            }
+          ]
+        },
+        "product": {
+          "include_current_state": true,
+          "include_analytics": true,
+          "aggregation_logic": "AVG(prior_claims_count) AS avg_prior_claims,\nSUM(CASE WHEN prior_claims_count >= 3 THEN 1 ELSE 0 END) AS high_frequency_claimants"
+        }
+      },
+
+      "validation": {
+        "not_null_check": true,
+        "range_check": {
+          "min": 0,
+          "max": 999
+        }
+      },
+
+      "business_rules": [
+        {
+          "rule_name": "Frequent Claimant Flag",
+          "condition": "prior_claims_count >= 3",
+          "action": "SET customer_claim_frequency = 'HIGH', risk_score = risk_score + 20",
+          "priority": 1
+        },
+        {
+          "rule_name": "First-Time Claimant",
+          "condition": "prior_claims_count = 0",
+          "action": "SET customer_claim_frequency = 'FIRST', complexity_score = complexity_score - 1",
+          "priority": 2
+        }
+      ]
+    },
+
+    {
+      "column_name": "assigned_investigator_id",
+      "operation": "ADD",
+      "data_type": "VARCHAR(20)",
+      "nullable": true,
+      "default_value": "NULL",
+      "description": "Foreign key to REF.INVESTIGATORS. Assigned when claim has fraud indicators or requires special investigation.",
+
+      "layer_lineage": {
+        "stage": {
+          "include": true,
+          "source_column": "investigator_id",
+          "parsing_logic": "-- Direct mapping from source\nUPPER(TRIM(investigator_id)) AS assigned_investigator_id"
+        },
+        "domain": {
+          "include": true,
+          "transformation": "-- Auto-assign investigator for flagged claims if not already assigned\nCASE\n    WHEN stg.assigned_investigator_id IS NOT NULL THEN stg.assigned_investigator_id\n    WHEN stg.fraud_flag = TRUE OR stg.litigation_flag = TRUE THEN\n        -- Auto-assign based on specialization and workload\n        (\n            SELECT inv.investigator_id\n            FROM REF.INVESTIGATORS inv\n            WHERE inv.status = 'Active'\n              AND inv.specialization = CASE\n                  WHEN stg.fraud_flag = TRUE THEN 'Fraud'\n                  WHEN stg.litigation_flag = TRUE THEN 'Litigation'\n                  ELSE 'General'\n              END\n            ORDER BY inv.current_caseload ASC, inv.experience_years DESC\n            LIMIT 1\n        )\n    ELSE NULL\nEND",
+          "scd_tracking": true
+        },
+        "domain_enriched": {
+          "include": true,
+          "enrichment_source": "REF.INVESTIGATORS",
+          "join_condition": "LEFT JOIN REF.INVESTIGATORS inv ON src.assigned_investigator_id = inv.investigator_id",
+          "derived_columns": [
+            {
+              "name": "investigator_full_name",
+              "expression": "COALESCE(inv.first_name || ' ' || inv.last_name, 'Not Assigned')",
+              "description": "Full name of assigned investigator"
+            },
+            {
+              "name": "investigator_specialization",
+              "expression": "inv.specialization",
+              "description": "Specialization area of the investigator"
+            },
+            {
+              "name": "investigator_experience_years",
+              "expression": "inv.experience_years",
+              "description": "Years of experience of assigned investigator"
+            },
+            {
+              "name": "investigation_required",
+              "expression": "CASE WHEN src.assigned_investigator_id IS NOT NULL THEN TRUE ELSE FALSE END",
+              "description": "Flag indicating claim requires investigation"
+            }
+          ]
+        },
+        "product": {
+          "include_current_state": true,
+          "include_analytics": true,
+          "aggregation_logic": "SUM(CASE WHEN investigation_required = TRUE THEN 1 ELSE 0 END) AS claims_under_investigation,\nCOUNT(DISTINCT assigned_investigator_id) AS unique_investigators_assigned"
+        }
+      },
+
+      "validation": {
+        "not_null_check": false,
+        "foreign_key": {
+          "reference_table": "REF.INVESTIGATORS",
+          "reference_column": "investigator_id"
+        }
+      },
+
+      "business_rules": [
+        {
+          "rule_name": "Auto-Assign Fraud Investigator",
+          "condition": "fraud_flag = TRUE AND assigned_investigator_id IS NULL",
+          "action": "Assign investigator with specialization='Fraud' and lowest caseload",
+          "priority": 1
+        },
+        {
+          "rule_name": "Auto-Assign Litigation Investigator",
+          "condition": "litigation_flag = TRUE AND assigned_investigator_id IS NULL AND fraud_flag = FALSE",
+          "action": "Assign investigator with specialization='Litigation' and lowest caseload",
+          "priority": 2
+        },
+        {
+          "rule_name": "High-Value Claim Investigation",
+          "condition": "total_incurred > 100000 AND assigned_investigator_id IS NULL",
+          "action": "Assign most experienced available investigator",
+          "priority": 3
+        },
+        {
+          "rule_name": "Update Investigator Caseload",
+          "condition": "assigned_investigator_id IS NOT NULL AND (NEW assignment OR investigator changed)",
+          "action": "INCREMENT REF.INVESTIGATORS.current_caseload WHERE investigator_id = assigned_investigator_id",
+          "priority": 10
+        }
+      ]
+    }
+  ],
+
+  "implementation": {
+    "ddl_changes": {
+      "stage_tables": [
+        "ALTER TABLE STAGE.CLAIMS ADD COLUMN telematics_data VARIANT;",
+        "ALTER TABLE STAGE.CLAIMS ADD COLUMN assigned_investigator_id VARCHAR(20);",
+        "COMMENT ON COLUMN STAGE.CLAIMS.telematics_data IS 'Raw IoT data from connected vehicles';",
+        "COMMENT ON COLUMN STAGE.CLAIMS.assigned_investigator_id IS 'FK to REF.INVESTIGATORS';"
+      ],
+      "domain_tables": [
+        "-- DOMAIN.CLAIMS",
+        "ALTER TABLE DOMAIN.CLAIMS ADD COLUMN telematics_data VARIANT;",
+        "ALTER TABLE DOMAIN.CLAIMS ADD COLUMN prior_claims_count NUMBER(5,0) DEFAULT 0 NOT NULL;",
+        "ALTER TABLE DOMAIN.CLAIMS ADD COLUMN assigned_investigator_id VARCHAR(20);",
+        "",
+        "-- DOMAIN.CLAIMS_ENRICHED",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN telematics_data VARIANT;",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN telematics_impact_severity VARCHAR(20);",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN telematics_speed_at_impact NUMBER(5,1);",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN telematics_location_lat FLOAT;",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN telematics_location_lon FLOAT;",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN telematics_data_available BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN prior_claims_count NUMBER(5,0) DEFAULT 0;",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN prior_claims_risk_level VARCHAR(20);",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN assigned_investigator_id VARCHAR(20);",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN investigator_full_name VARCHAR(100);",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN investigator_specialization VARCHAR(50);",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN investigator_experience_years NUMBER(3,0);",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN investigation_required BOOLEAN DEFAULT FALSE;"
+      ],
+      "product_tables": [
+        "-- PRODUCT.CLAIMS_CURRENT_STATE",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN telematics_data_available BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN telematics_impact_severity VARCHAR(20);",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN prior_claims_count NUMBER(5,0) DEFAULT 0;",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN prior_claims_risk_level VARCHAR(20);",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN assigned_investigator_id VARCHAR(20);",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN investigator_full_name VARCHAR(100);",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN investigation_required BOOLEAN DEFAULT FALSE;",
+        "",
+        "-- PRODUCT.CLAIMS_ANALYTICS",
+        "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS ADD COLUMN claims_with_telematics NUMBER DEFAULT 0;",
+        "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS ADD COLUMN avg_prior_claims NUMBER(5,2);",
+        "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS ADD COLUMN high_frequency_claimants NUMBER DEFAULT 0;",
+        "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS ADD COLUMN claims_under_investigation NUMBER DEFAULT 0;",
+        "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS ADD COLUMN unique_investigators_assigned NUMBER DEFAULT 0;"
+      ]
+    },
+
+    "stored_procedure_changes": {
+      "validation_section": [
+        "-- ========================================================================",
+        "-- VALIDATION: Telematics Data Structure",
+        "-- ========================================================================",
+        "INSERT INTO DOMAIN.ERROR_LOG (batch_id, error_timestamp, error_source, claim_id, error_type, error_message, error_severity)",
+        "SELECT",
+        "    :P_BATCH_ID,",
+        "    CURRENT_TIMESTAMP(),",
+        "    'SP_PROCESS_CLAIMS',",
+        "    claim_id,",
+        "    'TELEMATICS_INVALID',",
+        "    'Telematics data missing required fields (timestamp or device_id)',",
+        "    'WARNING'",
+        "FROM STAGE.CLAIMS",
+        "WHERE telematics_data IS NOT NULL",
+        "  AND (telematics_data:timestamp IS NULL OR telematics_data:device_id IS NULL);",
+        "",
+        "-- ========================================================================",
+        "-- VALIDATION: Investigator FK Check",
+        "-- ========================================================================",
+        "INSERT INTO DOMAIN.ERROR_LOG (batch_id, error_timestamp, error_source, claim_id, error_type, error_message, error_severity)",
+        "SELECT",
+        "    :P_BATCH_ID,",
+        "    CURRENT_TIMESTAMP(),",
+        "    'SP_PROCESS_CLAIMS',",
+        "    s.claim_id,",
+        "    'FK_VIOLATION',",
+        "    'assigned_investigator_id references non-existent investigator: ' || s.assigned_investigator_id,",
+        "    'ERROR'",
+        "FROM STAGE.CLAIMS s",
+        "LEFT JOIN REF.INVESTIGATORS inv ON s.assigned_investigator_id = inv.investigator_id",
+        "WHERE s.assigned_investigator_id IS NOT NULL",
+        "  AND inv.investigator_id IS NULL;"
+      ],
+
+      "business_rules_section": [
+        "-- ========================================================================",
+        "-- BUSINESS RULE: Calculate Prior Claims Count",
+        "-- ========================================================================",
+        "CREATE OR REPLACE TEMPORARY TABLE DOMAIN.TMP_PRIOR_CLAIMS AS",
+        "SELECT",
+        "    s.claim_id,",
+        "    s.customer_id,",
+        "    COALESCE((",
+        "        SELECT COUNT(*)",
+        "        FROM DOMAIN.CLAIMS hist",
+        "        WHERE hist.customer_id = s.customer_id",
+        "          AND hist.claim_id != s.claim_id",
+        "          AND hist.claim_date >= DATEADD(YEAR, -3, s.claim_date)",
+        "          AND hist.is_current = TRUE",
+        "    ), 0) AS prior_claims_count",
+        "FROM STAGE.CLAIMS s;",
+        "",
+        "-- ========================================================================",
+        "-- BUSINESS RULE: Auto-Assign Investigators",
+        "-- ========================================================================",
+        "CREATE OR REPLACE TEMPORARY TABLE DOMAIN.TMP_INVESTIGATOR_ASSIGN AS",
+        "SELECT",
+        "    s.claim_id,",
+        "    CASE",
+        "        WHEN s.assigned_investigator_id IS NOT NULL THEN s.assigned_investigator_id",
+        "        WHEN s.fraud_flag = TRUE THEN (",
+        "            SELECT inv.investigator_id",
+        "            FROM REF.INVESTIGATORS inv",
+        "            WHERE inv.status = 'Active' AND inv.specialization = 'Fraud'",
+        "            ORDER BY inv.current_caseload ASC, inv.experience_years DESC",
+        "            LIMIT 1",
+        "        )",
+        "        WHEN s.litigation_flag = TRUE THEN (",
+        "            SELECT inv.investigator_id",
+        "            FROM REF.INVESTIGATORS inv",
+        "            WHERE inv.status = 'Active' AND inv.specialization = 'Litigation'",
+        "            ORDER BY inv.current_caseload ASC, inv.experience_years DESC",
+        "            LIMIT 1",
+        "        )",
+        "        WHEN s.total_incurred > 100000 THEN (",
+        "            SELECT inv.investigator_id",
+        "            FROM REF.INVESTIGATORS inv",
+        "            WHERE inv.status = 'Active'",
+        "            ORDER BY inv.experience_years DESC, inv.current_caseload ASC",
+        "            LIMIT 1",
+        "        )",
+        "        ELSE NULL",
+        "    END AS assigned_investigator_id",
+        "FROM STAGE.CLAIMS s;",
+        "",
+        "-- ========================================================================",
+        "-- BUSINESS RULE: Telematics Fraud Detection",
+        "-- ========================================================================",
+        "UPDATE STAGE.CLAIMS s",
+        "SET",
+        "    fraud_flag = TRUE,",
+        "    fraud_reason = COALESCE(fraud_reason || '; ', '') || 'Telematics: Excessive speed at impact'",
+        "WHERE s.telematics_data IS NOT NULL",
+        "  AND s.telematics_data:speed_mph::NUMBER > 100",
+        "  AND s.claim_type = 'AUTO';"
+      ],
+
+      "merge_columns_to_add": [
+        "-- Add to INSERT column list in MERGE INTO DOMAIN.CLAIMS:",
+        "telematics_data,",
+        "prior_claims_count,",
+        "assigned_investigator_id,",
+        "",
+        "-- Add to VALUES in MERGE:",
+        "src.telematics_data,",
+        "pc.prior_claims_count,",
+        "ia.assigned_investigator_id,",
+        "",
+        "-- Add to UPDATE SET in MERGE:",
+        "tgt.telematics_data = src.telematics_data,",
+        "tgt.prior_claims_count = pc.prior_claims_count,",
+        "tgt.assigned_investigator_id = ia.assigned_investigator_id,"
+      ]
+    },
+
+    "task_changes": {
+      "task_enrich_claims": {
+        "new_joins": [
+          "-- Add after existing LEFT JOINs:",
+          "LEFT JOIN REF.INVESTIGATORS inv ON src.assigned_investigator_id = inv.investigator_id"
+        ],
+        "new_select_columns": [
+          "-- Telematics columns",
+          "src.telematics_data,",
+          "CASE",
+          "    WHEN src.telematics_data:impact_force_g::FLOAT > 50 THEN 'Severe'",
+          "    WHEN src.telematics_data:impact_force_g::FLOAT > 25 THEN 'Moderate'",
+          "    WHEN src.telematics_data:impact_force_g::FLOAT > 10 THEN 'Minor'",
+          "    WHEN src.telematics_data:impact_force_g::FLOAT IS NOT NULL THEN 'Minimal'",
+          "    ELSE 'Unknown'",
+          "END AS telematics_impact_severity,",
+          "src.telematics_data:speed_mph::NUMBER(5,1) AS telematics_speed_at_impact,",
+          "src.telematics_data:gps.latitude::FLOAT AS telematics_location_lat,",
+          "src.telematics_data:gps.longitude::FLOAT AS telematics_location_lon,",
+          "CASE WHEN src.telematics_data IS NOT NULL THEN TRUE ELSE FALSE END AS telematics_data_available,",
+          "",
+          "-- Prior claims columns",
+          "src.prior_claims_count,",
+          "CASE",
+          "    WHEN src.prior_claims_count >= 5 THEN 'Very High'",
+          "    WHEN src.prior_claims_count >= 3 THEN 'High'",
+          "    WHEN src.prior_claims_count >= 2 THEN 'Moderate'",
+          "    WHEN src.prior_claims_count = 1 THEN 'Low'",
+          "    ELSE 'First Claim'",
+          "END AS prior_claims_risk_level,",
+          "",
+          "-- Investigator columns",
+          "src.assigned_investigator_id,",
+          "COALESCE(inv.first_name || ' ' || inv.last_name, 'Not Assigned') AS investigator_full_name,",
+          "inv.specialization AS investigator_specialization,",
+          "inv.experience_years AS investigator_experience_years,",
+          "CASE WHEN src.assigned_investigator_id IS NOT NULL THEN TRUE ELSE FALSE END AS investigation_required,"
+        ],
+        "new_merge_columns": [
+          "-- Add to INSERT column list:",
+          "telematics_data, telematics_impact_severity, telematics_speed_at_impact,",
+          "telematics_location_lat, telematics_location_lon, telematics_data_available,",
+          "prior_claims_count, prior_claims_risk_level,",
+          "assigned_investigator_id, investigator_full_name, investigator_specialization,",
+          "investigator_experience_years, investigation_required,",
+          "",
+          "-- Add to VALUES:",
+          "enriched.telematics_data, enriched.telematics_impact_severity, enriched.telematics_speed_at_impact,",
+          "enriched.telematics_location_lat, enriched.telematics_location_lon, enriched.telematics_data_available,",
+          "enriched.prior_claims_count, enriched.prior_claims_risk_level,",
+          "enriched.assigned_investigator_id, enriched.investigator_full_name, enriched.investigator_specialization,",
+          "enriched.investigator_experience_years, enriched.investigation_required,",
+          "",
+          "-- Add to WHEN MATCHED UPDATE SET:",
+          "tgt.telematics_data = enriched.telematics_data,",
+          "tgt.telematics_impact_severity = enriched.telematics_impact_severity,",
+          "tgt.telematics_speed_at_impact = enriched.telematics_speed_at_impact,",
+          "tgt.telematics_location_lat = enriched.telematics_location_lat,",
+          "tgt.telematics_location_lon = enriched.telematics_location_lon,",
+          "tgt.telematics_data_available = enriched.telematics_data_available,",
+          "tgt.prior_claims_count = enriched.prior_claims_count,",
+          "tgt.prior_claims_risk_level = enriched.prior_claims_risk_level,",
+          "tgt.assigned_investigator_id = enriched.assigned_investigator_id,",
+          "tgt.investigator_full_name = enriched.investigator_full_name,",
+          "tgt.investigator_specialization = enriched.investigator_specialization,",
+          "tgt.investigator_experience_years = enriched.investigator_experience_years,",
+          "tgt.investigation_required = enriched.investigation_required,"
+        ]
+      },
+
+      "task_load_product_current": {
+        "new_select_columns": [
+          "e.telematics_data_available,",
+          "e.telematics_impact_severity,",
+          "e.prior_claims_count,",
+          "e.prior_claims_risk_level,",
+          "e.assigned_investigator_id,",
+          "e.investigator_full_name,",
+          "e.investigation_required,"
+        ],
+        "new_merge_columns": [
+          "-- Add to column lists (INSERT and VALUES):",
+          "telematics_data_available, telematics_impact_severity,",
+          "prior_claims_count, prior_claims_risk_level,",
+          "assigned_investigator_id, investigator_full_name, investigation_required"
+        ]
+      },
+
+      "task_aggregate_analytics": {
+        "new_aggregations": [
+          "-- Add to SELECT clause:",
+          "SUM(CASE WHEN p.telematics_data_available = TRUE THEN 1 ELSE 0 END) AS claims_with_telematics,",
+          "AVG(p.prior_claims_count) AS avg_prior_claims,",
+          "SUM(CASE WHEN p.prior_claims_count >= 3 THEN 1 ELSE 0 END) AS high_frequency_claimants,",
+          "SUM(CASE WHEN p.investigation_required = TRUE THEN 1 ELSE 0 END) AS claims_under_investigation,",
+          "COUNT(DISTINCT p.assigned_investigator_id) AS unique_investigators_assigned,"
+        ],
+        "new_group_by_columns": []
+      }
+    },
+
+    "migration_strategy": {
+      "backfill_required": true,
+      "backfill_sql": [
+        "-- Backfill prior_claims_count for existing DOMAIN.CLAIMS records",
+        "UPDATE DOMAIN.CLAIMS dc",
+        "SET prior_claims_count = (",
+        "    SELECT COUNT(*)",
+        "    FROM DOMAIN.CLAIMS hist",
+        "    WHERE hist.customer_id = dc.customer_id",
+        "      AND hist.claim_id != dc.claim_id",
+        "      AND hist.claim_date >= DATEADD(YEAR, -3, dc.claim_date)",
+        "      AND hist.claim_date < dc.claim_date",
+        "      AND hist.is_current = TRUE",
+        ")",
+        "WHERE dc.is_current = TRUE;",
+        "",
+        "-- Backfill telematics columns with NULL (no historical data)",
+        "UPDATE DOMAIN.CLAIMS SET telematics_data = NULL WHERE telematics_data IS NULL;",
+        "",
+        "-- Auto-assign investigators for existing flagged claims",
+        "-- (Run after REF.INVESTIGATORS is populated)",
+        "UPDATE DOMAIN.CLAIMS dc",
+        "SET assigned_investigator_id = (",
+        "    SELECT inv.investigator_id",
+        "    FROM REF.INVESTIGATORS inv",
+        "    WHERE inv.status = 'Active'",
+        "      AND inv.specialization = CASE",
+        "          WHEN dc.fraud_flag = TRUE THEN 'Fraud'",
+        "          WHEN dc.litigation_flag = TRUE THEN 'Litigation'",
+        "          ELSE 'General'",
+        "      END",
+        "    ORDER BY inv.current_caseload ASC, inv.experience_years DESC",
+        "    LIMIT 1",
+        ")",
+        "WHERE dc.is_current = TRUE",
+        "  AND dc.assigned_investigator_id IS NULL",
+        "  AND (dc.fraud_flag = TRUE OR dc.litigation_flag = TRUE);"
+      ],
+      "deployment_order": [
+        "1. Run DDL for STAGE.CLAIMS (add telematics_data, assigned_investigator_id)",
+        "2. Run DDL for DOMAIN.CLAIMS (add all 3 columns)",
+        "3. Run DDL for DOMAIN.CLAIMS_ENRICHED (add all derived columns)",
+        "4. Run DDL for PRODUCT tables",
+        "5. Run backfill for prior_claims_count",
+        "6. Run backfill for assigned_investigator_id",
+        "7. Update SP_PROCESS_CLAIMS with new validation and business rules",
+        "8. Suspend all tasks",
+        "9. Recreate TASK_ENRICH_CLAIMS with new columns",
+        "10. Recreate TASK_LOAD_PRODUCT_CURRENT with new columns",
+        "11. Recreate TASK_AGGREGATE_ANALYTICS with new aggregations",
+        "12. Resume tasks (child first, then root)",
+        "13. Verify with integration tests",
+        "14. Monitor task history for 24 hours"
+      ]
+    }
+  },
+
+  "testing": {
+    "unit_tests": [
+      {
+        "test_name": "Telematics JSON Parsing",
+        "description": "Verify telematics JSON is correctly parsed",
+        "setup_sql": "INSERT INTO STAGE.CLAIMS (claim_id, claim_number, ..., telematics_data) VALUES (99901, 'TEST-001', ..., PARSE_JSON('{\"timestamp\": \"2024-12-01T10:30:00Z\", \"device_id\": \"DEV-001\", \"speed_mph\": 45.5, \"impact_force_g\": 32.1, \"gps\": {\"latitude\": 41.8781, \"longitude\": -87.6298, \"city\": \"Chicago\"}}'));",
+        "test_sql": "SELECT telematics_data:speed_mph::NUMBER, telematics_data:impact_force_g::NUMBER, telematics_data:gps.city::VARCHAR FROM STAGE.CLAIMS WHERE claim_id = 99901;",
+        "expected_result": "45.5, 32.1, 'Chicago'"
+      },
+      {
+        "test_name": "Prior Claims Count Calculation",
+        "description": "Verify prior claims count is correctly calculated",
+        "setup_sql": "-- Insert 3 historical claims for customer 1001 INSERT INTO DOMAIN.CLAIMS (claim_id, customer_id, claim_date, is_current, scd_version) VALUES (99902, 1001, DATEADD(MONTH, -6, CURRENT_DATE()), TRUE, 1), (99903, 1001, DATEADD(MONTH, -12, CURRENT_DATE()), TRUE, 1), (99904, 1001, DATEADD(YEAR, -4, CURRENT_DATE()), TRUE, 1);",
+        "test_sql": "SELECT COUNT(*) FROM DOMAIN.CLAIMS WHERE customer_id = 1001 AND claim_date >= DATEADD(YEAR, -3, CURRENT_DATE()) AND is_current = TRUE;",
+        "expected_result": "2 (excludes the 4-year-old claim)"
+      },
+      {
+        "test_name": "Investigator FK Validation",
+        "description": "Verify invalid investigator_id is caught",
+        "setup_sql": "INSERT INTO STAGE.CLAIMS (..., assigned_investigator_id) VALUES (..., 'INVALID-999');",
+        "test_sql": "CALL SP_PROCESS_CLAIMS('TEST-BATCH'); SELECT COUNT(*) FROM DOMAIN.ERROR_LOG WHERE error_type = 'FK_VIOLATION' AND batch_id = 'TEST-BATCH';",
+        "expected_result": "1 (error logged)"
+      },
+      {
+        "test_name": "Auto-Assign Fraud Investigator",
+        "description": "Verify fraud-flagged claims get investigator auto-assigned",
+        "setup_sql": "INSERT INTO STAGE.CLAIMS (..., fraud_flag, assigned_investigator_id) VALUES (..., TRUE, NULL);",
+        "test_sql": "CALL SP_PROCESS_CLAIMS('TEST-BATCH'); SELECT assigned_investigator_id FROM DOMAIN.CLAIMS WHERE claim_id = [test_claim_id] AND is_current = TRUE;",
+        "expected_result": "NOT NULL (investigator with specialization='Fraud' assigned)"
+      }
+    ],
+
+    "integration_tests": [
+      {
+        "test_name": "End-to-End New Claim with Telematics",
+        "description": "Insert a claim with telematics data and verify it flows through all layers",
+        "steps": [
+          "1. Insert test claim into STAGE.CLAIMS with telematics JSON",
+          "2. Run CALL SP_PROCESS_CLAIMS('INT-TEST-001')",
+          "3. Verify claim in DOMAIN.CLAIMS with prior_claims_count calculated",
+          "4. Execute TASK_ENRICH_CLAIMS manually",
+          "5. Verify DOMAIN.CLAIMS_ENRICHED has derived columns populated",
+          "6. Execute TASK_LOAD_PRODUCT_CURRENT manually",
+          "7. Verify PRODUCT.CLAIMS_CURRENT_STATE has new columns",
+          "8. Execute TASK_AGGREGATE_ANALYTICS manually",
+          "9. Verify PRODUCT.CLAIMS_ANALYTICS has updated aggregations"
+        ],
+        "validation_query": "SELECT ce.claim_id, ce.telematics_impact_severity, ce.telematics_data_available, ce.prior_claims_risk_level, ce.investigator_full_name, ce.investigation_required, p.claims_with_telematics, p.claims_under_investigation FROM DOMAIN.CLAIMS_ENRICHED ce CROSS JOIN (SELECT * FROM PRODUCT.CLAIMS_ANALYTICS LIMIT 1) p WHERE ce.claim_id = [test_claim_id];",
+        "expected_outcome": "All derived columns populated, analytics updated"
+      },
+      {
+        "test_name": "Fraud Auto-Assignment Flow",
+        "description": "Verify fraud-flagged claim triggers investigator assignment",
+        "steps": [
+          "1. Insert claim with fraud_flag=TRUE, assigned_investigator_id=NULL",
+          "2. Run SP_PROCESS_CLAIMS",
+          "3. Verify assigned_investigator_id is populated with Fraud specialist",
+          "4. Run enrichment task",
+          "5. Verify investigator_full_name and investigation_required=TRUE"
+        ],
+        "validation_query": "SELECT dc.assigned_investigator_id, inv.specialization, ce.investigator_full_name, ce.investigation_required FROM DOMAIN.CLAIMS dc JOIN REF.INVESTIGATORS inv ON dc.assigned_investigator_id = inv.investigator_id JOIN DOMAIN.CLAIMS_ENRICHED ce ON dc.claim_id = ce.claim_id WHERE dc.claim_id = [test_claim_id] AND dc.is_current = TRUE;",
+        "expected_outcome": "Investigator with specialization='Fraud' assigned, investigation_required=TRUE"
+      }
+    ],
+
+    "regression_tests": [
+      "Existing claims without telematics should have telematics_data=NULL, telematics_data_available=FALSE",
+      "Existing enrichment logic (policy, customer, adjuster, claim_type joins) still works",
+      "SCD Type 2 versioning still works for updated claims",
+      "Complexity score and priority score calculations unchanged for existing fields",
+      "All existing analytics aggregations still compute correctly"
+    ]
+  },
+
+  "rollback": {
+    "rollback_sql": [
+      "-- Suspend tasks first",
+      "ALTER TASK DOMAIN.TASK_ENRICH_CLAIMS SUSPEND;",
+      "ALTER TASK DOMAIN.TASK_LOAD_PRODUCT_CURRENT SUSPEND;",
+      "ALTER TASK DOMAIN.TASK_AGGREGATE_ANALYTICS SUSPEND;",
+      "",
+      "-- Drop new columns from PRODUCT",
+      "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS DROP COLUMN claims_with_telematics;",
+      "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS DROP COLUMN avg_prior_claims;",
+      "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS DROP COLUMN high_frequency_claimants;",
+      "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS DROP COLUMN claims_under_investigation;",
+      "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS DROP COLUMN unique_investigators_assigned;",
+      "",
+      "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE DROP COLUMN telematics_data_available;",
+      "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE DROP COLUMN telematics_impact_severity;",
+      "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE DROP COLUMN prior_claims_count;",
+      "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE DROP COLUMN prior_claims_risk_level;",
+      "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE DROP COLUMN assigned_investigator_id;",
+      "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE DROP COLUMN investigator_full_name;",
+      "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE DROP COLUMN investigation_required;",
+      "",
+      "-- Drop new columns from DOMAIN.CLAIMS_ENRICHED (all 13 new columns)",
+      "-- ... similar DROP COLUMN statements ...",
+      "",
+      "-- Drop new columns from DOMAIN.CLAIMS",
+      "ALTER TABLE DOMAIN.CLAIMS DROP COLUMN telematics_data;",
+      "ALTER TABLE DOMAIN.CLAIMS DROP COLUMN prior_claims_count;",
+      "ALTER TABLE DOMAIN.CLAIMS DROP COLUMN assigned_investigator_id;",
+      "",
+      "-- Drop new columns from STAGE.CLAIMS",
+      "ALTER TABLE STAGE.CLAIMS DROP COLUMN telematics_data;",
+      "ALTER TABLE STAGE.CLAIMS DROP COLUMN assigned_investigator_id;",
+      "",
+      "-- Restore original SP_PROCESS_CLAIMS from backup",
+      "-- CREATE OR REPLACE PROCEDURE DOMAIN.SP_PROCESS_CLAIMS AS ... (original version)",
+      "",
+      "-- Restore original task definitions from backup",
+      "-- Recreate tasks with original column lists",
+      "",
+      "-- Resume tasks",
+      "ALTER TASK DOMAIN.TASK_AGGREGATE_ANALYTICS RESUME;",
+      "ALTER TASK DOMAIN.TASK_LOAD_PRODUCT_CURRENT RESUME;",
+      "ALTER TASK DOMAIN.TASK_ENRICH_CLAIMS RESUME;"
+    ],
+    "data_preservation": "Data written to new columns will be lost on rollback. If data preservation is required, create backup tables before rollback: CREATE TABLE BACKUP.CLAIMS_NEW_COLUMNS_20241206 AS SELECT claim_id, telematics_data, prior_claims_count, assigned_investigator_id FROM DOMAIN.CLAIMS WHERE telematics_data IS NOT NULL OR prior_claims_count > 0 OR assigned_investigator_id IS NOT NULL;"
+  }
+}

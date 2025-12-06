@@ -1,0 +1,15 @@
+# Snowflake
+snowflake-connector-python
+cryptography
+
+# AWS Bedrock & Strands Agents
+strands-agents
+boto3
+botocore
+
+# Configuration
+pyyaml
+python-dotenv
+
+# Utilities
+typing-extensions
