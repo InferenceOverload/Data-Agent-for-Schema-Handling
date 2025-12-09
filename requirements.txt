@@ -13,3 +13,10 @@ python-dotenv
 
 # Utilities
 typing-extensions
+
+# Web UI (FastAPI + Streamlit)
+fastapi
+uvicorn[standard]
+streamlit
+requests
+python-multipart
