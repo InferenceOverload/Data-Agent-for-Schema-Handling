@@ -2,6 +2,132 @@
 
 An AI-powered multi-agent system that automates schema change management in Snowflake data pipelines. Built with AWS Strands Agents SDK and Amazon Bedrock (Claude), this system discovers pipeline dependencies, analyzes impact, generates SQL modifications, and validates changes with human approval checkpoints.
 
+## Quick Start
+
+```bash
+# 1. Clone and setup
+git clone <repo-url>
+cd Data-Agent-for-Schema-Handling
+
+# 2. Create virtual environment
+python3 -m venv venv
+source venv/bin/activate  # Windows: venv\Scripts\activate
+
+# 3. Install dependencies
+pip install -r requirements.txt
+
+# 4. Start the application
+python start.py
+```
+
+This opens the Web UI at **http://localhost:8501**
+
+## Running the Application
+
+### Web UI (Recommended)
+
+```bash
+python start.py
+# or
+python start.py ui
+```
+
+This starts both the API server (port 8000) and the Streamlit UI (port 8501). Your browser will automatically open to the UI.
+
+**Features:**
+- 5-step wizard: Upload → Analyze → Validate → Generate → Complete
+- Real-time progress updates every 10-15 seconds
+- Validation issue blocking with acknowledgment
+- Download generated SQL files directly
+
+### Console Mode
+
+```bash
+python start.py console
+```
+
+Interactive command-line interface for running workflows.
+
+### API Only
+
+```bash
+# Start just the API server
+uvicorn api.server:app --host 0.0.0.0 --port 8000
+
+# API documentation available at:
+# http://localhost:8000/docs
+```
+
+## Web UI Workflow
+
+### Step 1: Upload Mapping Document
+
+Upload a JSON mapping document that describes the schema changes:
+
+```json
+{
+  "metadata": {
+    "change_id": "CR-2024-001",
+    "description": "Add fraud detection columns",
+    "requested_by": "John Smith",
+    "priority": "high"
+  },
+  "columns": [
+    {
+      "column_name": "fraud_reason",
+      "data_type": "VARCHAR(500)",
+      "description": "Reason for fraud flag",
+      "operation": "ADD"
+    },
+    {
+      "column_name": "risk_score",
+      "data_type": "NUMBER(5,2)",
+      "description": "Risk score 0-100",
+      "operation": "ADD"
+    }
+  ],
+  "target_tables": [
+    "STAGE.CLAIMS",
+    "DOMAIN.CLAIMS"
+  ]
+}
+```
+
+Or click "Use Sample Mapping" to load the included test file.
+
+### Step 2: Analysis
+
+The Alignment Agent parses your mapping document and extracts:
+- Intent (ADD_COLUMNS, MODIFY_COLUMNS, etc.)
+- Column definitions
+- Business rules
+- Layer transformations
+
+### Step 3: Validation
+
+The Validation Agent checks against Snowflake:
+- Table existence
+- Column compatibility
+- Procedure references
+
+**If issues are found:**
+- Detailed error messages are displayed
+- You must acknowledge issues before proceeding
+- Option to go back and fix the mapping document
+
+### Step 4: Code Generation
+
+The Code Generator Agent creates:
+- ALTER TABLE statements for each target table
+- Modified stored procedures with new columns
+- Task and stream updates if applicable
+
+### Step 5: Complete
+
+Download your generated SQL files:
+- `alter_tables.sql` - DDL statements
+- `sp_*_modified.sql` - Modified procedures
+
 ## Overview
 
 When adding new columns to a data pipeline, a data engineer typically needs to:
@@ -12,19 +138,6 @@ When adding new columns to a data pipeline, a data engineer typically needs to:
 5. Deploy changes safely
 
 **DE Agent automates steps 1-4**, reducing hours of manual work to minutes while maintaining human oversight through approval checkpoints.
-
-### Demo Use Case: Hartford Insurance Claims Pipeline
-
-This demo uses a realistic insurance claims processing pipeline with:
-- 14 tables across 4 schemas (STAGE, DOMAIN, PRODUCT, REF)
-- 3 automated tasks with CDC streams
-- 1 stored procedure (556 lines) with SCD Type 2 logic
-- 500 sample claims with reference data
-
-The demo adds 3 new columns:
-- `telematics_data` (VARIANT) - JSON from vehicle telematics
-- `prior_claims_count` (NUMBER) - Customer's previous claims count
-- `assigned_investigator_id` (VARCHAR) - Auto-assigned for fraud cases
 
 ## Architecture
 
@@ -38,30 +151,21 @@ The demo adds 3 new columns:
          │                            │                            │
          ▼                            ▼                            ▼
 ┌─────────────────┐        ┌─────────────────┐        ┌─────────────────┐
-│ DISCOVERY AGENT │        │ ANALYSIS AGENT  │        │ CODE GENERATOR  │
-│                 │        │                 │        │                 │
-│ Explores SF     │───────▶│ Determines      │───────▶│ Generates       │
-│ metadata to map │        │ impact of       │        │ ALTER TABLE &   │
-│ pipeline        │        │ schema changes  │        │ procedure mods  │
-└─────────────────┘        └─────────────────┘        └─────────────────┘
-                                                               │
-                                                               ▼
-                                                    ┌─────────────────┐
-                                                    │ VALIDATOR AGENT │
-                                                    │                 │
-                                                    │ Checks SQL      │
-                                                    │ syntax & logic  │
-                                                    └─────────────────┘
+│ ALIGNMENT AGENT │        │ VALIDATION      │        │ CODE GENERATOR  │
+│                 │        │ AGENT           │        │                 │
+│ Parses mapping  │───────▶│ Verifies tables │───────▶│ Generates       │
+│ documents       │        │ exist in SF     │        │ ALTER TABLE &   │
+└─────────────────┘        └─────────────────┘        │ procedure mods  │
+                                                      └─────────────────┘
 ```
 
 ### Agents
 
 | Agent | Purpose | Tools |
 |-------|---------|-------|
-| **Discovery Agent** | Explores Snowflake metadata to map pipeline structure | `fetch_ddl`, `execute_query` |
-| **Analysis Agent** | Determines modification locations and complexity | `analyze_procedure_structure`, `find_modification_points` |
+| **Alignment Agent** | Parses mapping documents and extracts structured requirements | `extract_columns`, `identify_intent` |
+| **Validation Agent** | Verifies tables and procedures exist in Snowflake | `validate_table_exists`, `batch_validate_tables` |
 | **Code Generator Agent** | Generates ALTER TABLE and modified procedure code | `generate_alter_statements`, `modify_procedure` |
-| **Validator Agent** | Validates SQL syntax and business logic | `validate_syntax`, `quick_validate` |
 
 ### Smart Context Management
 
@@ -134,161 +238,120 @@ cd setup
 # ... through 10_create_tasks.sql
 ```
 
-Or use the Python task creator:
-```bash
-python setup/create_all_tasks.py
-```
-
 ## Usage
 
-### Run Full Workflow (Interactive)
+### Start the Web UI (Recommended)
 
 ```bash
-python main.py
+python start.py
 ```
 
-This runs the 5-phase workflow with approval prompts between each phase:
-1. **Discovery** - Maps the pipeline structure
-2. **Analysis** - Identifies modification points
-3. **Code Generation** - Creates SQL changes
-4. **Validation** - Checks generated code
-5. **Output** - Saves files to `generated_code/`
+This command:
+1. Starts the FastAPI backend on port 8000
+2. Starts the Streamlit UI on port 8501
+3. Opens your browser automatically
 
-### Run with Auto-Approve
+**Available commands:**
 
-```bash
-python main.py --auto
-```
+| Command | Description |
+|---------|-------------|
+| `python start.py` | Start Web UI (default) |
+| `python start.py ui` | Start Web UI |
+| `python start.py console` | Interactive console mode |
+| `python start.py help` | Show help |
 
-Skip approval prompts (for testing/demos).
+### API Endpoints
 
-### Specify Change Request ID
+When running, the API is available at `http://localhost:8000`:
 
-```bash
-python main.py --cr CR-2024-001
-```
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/` | GET | Health check |
+| `/workflow/start` | POST | Start a new workflow |
+| `/workflow/{id}/status` | GET | Get workflow status |
+| `/workflow/{id}/approve/{phase}` | POST | Approve a phase |
 
-Track changes with a ticket/CR number.
+API docs: http://localhost:8000/docs
 
-### Command Line Options
+### Mapping Document Format
 
-```
-python main.py --help
-
-Options:
-  --auto           Auto-approve all phases (no prompts)
-  --cr CR-ID       Change request ID (e.g., CR-2024-001)
-  --procedure NAME Target procedure to modify (default: SP_PROCESS_CLAIMS)
-```
-
-## Example Output
-
-```
-=====================================================
-DE Agent - Data Engineering Schema Change Automation
-=====================================================
-
-New Columns to Add:
-  - telematics_data (VARIANT): JSON data from vehicle telematics
-  - prior_claims_count (NUMBER(10,0)): Count of customer's previous claims
-  - assigned_investigator_id (VARCHAR(50)): FK to investigators table
-
-----------------------------------------------------------------------
-PHASE 1: DISCOVERY
-----------------------------------------------------------------------
-Initializing Discovery Agent...
-Discovery completed:
-  Result length: 15234 characters
-
-==================================================
-APPROVAL CHECKPOINT: DISCOVERY
-==================================================
-Proceed to next phase? [y]es / [n]o / [d]etails: y
-
-----------------------------------------------------------------------
-PHASE 2: ANALYSIS
-----------------------------------------------------------------------
-Analyzing SP_PROCESS_CLAIMS...
-Analysis completed:
-  Complexity: COMPLEX
-
-----------------------------------------------------------------------
-PHASE 3: CODE GENERATION
-----------------------------------------------------------------------
-Generating ALTER TABLE statements...
-  Generated ALTER statements: 892 chars
-Modifying SP_PROCESS_CLAIMS using sectional approach...
-  Original: 556 lines
-  Strategy: sectional
-  Modified: 663 lines
-  Lines added: 107
-
-----------------------------------------------------------------------
-PHASE 5: OUTPUT
-----------------------------------------------------------------------
-  Saved: generated_code/ddl/alter_tables.sql
-  Saved: generated_code/procedures/sp_process_claims_v2.sql
-  Saved: generated_code/workflow_summary_CR-2024-001.json
-
-======================================================================
-WORKFLOW COMPLETE
-======================================================================
-Change Request: CR-2024-001
-Status: COMPLETED
-
-Generated Files:
-  - alter_tables.sql: generated_code/ddl/alter_tables.sql
-  - sp_process_claims_v2.sql: generated_code/procedures/sp_process_claims_v2.sql
+```json
+{
+  "metadata": {
+    "change_id": "CR-2024-001",
+    "description": "Human-readable description",
+    "requested_by": "Your Name",
+    "priority": "high|medium|low"
+  },
+  "columns": [
+    {
+      "column_name": "new_column_name",
+      "data_type": "VARCHAR(100)",
+      "description": "What this column stores",
+      "operation": "ADD",
+      "default_value": null,
+      "nullable": true
+    }
+  ],
+  "target_tables": [
+    "SCHEMA.TABLE_NAME"
+  ],
+  "procedures": [
+    "SP_PROCEDURE_NAME"
+  ],
+  "business_rules": [
+    {
+      "rule_id": "BR-001",
+      "description": "Business rule description",
+      "sql_logic": "CASE WHEN condition THEN value END"
+    }
+  ]
+}
 ```
 
 ## Project Structure
 
 ```
 Data-Agent-for-Schema-Handling/
-├── main.py                    # CLI entry point
+├── start.py                   # Main entry point - start here!
 ├── requirements.txt           # Python dependencies
+├── sample_mapping_test.json   # Sample mapping document for testing
+├── api/
+│   └── server.py             # FastAPI backend
+├── ui/
+│   └── app.py                # Streamlit Web UI
 ├── src/
-│   ├── orchestrator.py       # Main workflow coordinator
 │   ├── agents/
-│   │   ├── discovery_agent.py    # Pipeline exploration
-│   │   ├── analysis_agent.py     # Impact analysis
-│   │   ├── code_generator_agent.py  # SQL generation
-│   │   └── validator_agent.py    # Code validation
+│   │   ├── orchestrator_agent.py  # Main workflow coordinator
+│   │   ├── alignment_agent.py     # Mapping document parser
+│   │   ├── validation_agent.py    # Snowflake validation
+│   │   └── code_generator_agent.py  # SQL generation
 │   ├── tools/
-│   │   ├── snowflake_tools.py    # @tool decorators for SF queries
-│   │   ├── analysis_tools.py     # Analysis helper tools
-│   │   ├── code_generation_tools.py  # Code gen tools
-│   │   └── validation_tools.py   # Validation tools
+│   │   ├── snowflake_tools.py     # Snowflake query tools
+│   │   ├── validation_tools.py    # Validation tools
+│   │   └── code_generation_tools.py  # Code gen tools
+│   ├── hooks/
+│   │   └── approval_hooks.py      # Human-in-the-loop hooks
 │   └── utils/
-│       ├── snowflake_client.py   # Snowflake connection wrapper
-│       ├── context_manager.py    # Smart chunking & strategy
-│       ├── procedure_modifier.py # Sectional procedure editing
-│       └── sql_parser.py         # SQL parsing utilities
+│       ├── snowflake_client.py    # Snowflake connection
+│       └── context_manager.py     # Smart chunking
 ├── config/
-│   └── snowflake_config.json # Snowflake credentials
+│   └── snowflake_config.json      # Snowflake credentials
 ├── docs/
-│   ├── ARCHITECTURE.md       # Pipeline architecture
-│   └── AWS_SETUP.md          # AWS/Bedrock setup guide
+│   ├── ARCHITECTURE.md            # Pipeline architecture
+│   └── AWS_SETUP.md               # AWS/Bedrock setup
 ├── setup/
-│   ├── 01_create_infrastructure.sql  # Setup scripts
-│   └── ...
-├── tests/
-│   ├── test_discovery_agent.py
-│   ├── test_analysis_agent.py
-│   ├── test_code_generator.py
-│   ├── test_validator.py
-│   ├── test_context_manager.py
-│   └── test_procedure_modifier.py
-└── generated_code/           # Output directory
-    ├── ddl/                  # ALTER TABLE statements
-    └── procedures/           # Modified procedures
+│   └── *.sql                      # Snowflake setup scripts
+└── generated_code/                # Output directory
+    ├── ddl/                       # ALTER TABLE statements
+    └── procedures/                # Modified procedures
 ```
 
 ## Configuration
 
 ### Environment Variables
 
-Create a `.env` file (copy from `.env.example`):
+Create a `.env` file:
 
 ```bash
 # AWS Configuration
@@ -305,99 +368,31 @@ SNOWFLAKE_WAREHOUSE=DE_AGENT_WH
 SNOWFLAKE_DATABASE=DE_AGENT_DEMO
 ```
 
-### Adding New Columns
+## Troubleshooting
 
-Modify `main.py` or pass programmatically:
-
-```python
-new_columns = [
-    {
-        "name": "my_new_column",
-        "type": "VARCHAR(100)",
-        "description": "Description for analysis",
-        "transformation": "Business logic description"
-    }
-]
-
-orchestrator = Orchestrator(change_request_id="CR-2024-002")
-results = orchestrator.run_full_workflow(
-    new_columns=new_columns,
-    target_procedure="SP_PROCESS_CLAIMS",
-    target_tables=["STAGE.CLAIMS", "DOMAIN.CLAIMS"]
-)
-```
-
-## Testing
-
-Run individual test files:
+### Port Already in Use
 
 ```bash
-# Test Snowflake connection
-python tests/test_snowflake_connection.py
-
-# Test Bedrock/AWS connection
-python tests/test_bedrock_connection.py
-
-# Test individual agents
-python tests/test_discovery_agent.py
-python tests/test_analysis_agent.py
-python tests/test_code_generator.py
-python tests/test_validator.py
-
-# Test utilities
-python tests/test_context_manager.py
-python tests/test_procedure_modifier.py
+# The start script will prompt to kill existing processes
+# Or manually kill them:
+lsof -ti :8000 | xargs kill -9
+lsof -ti :8501 | xargs kill -9
 ```
 
-## Extending the System
+### API Not Responding
 
-### Adding New Agents
+Check the terminal output for errors. Common issues:
+- Missing dependencies: `pip install -r requirements.txt`
+- AWS credentials not configured: `aws configure`
+- Snowflake config missing: Create `config/snowflake_config.json`
 
-1. Create agent in `src/agents/`:
-```python
-from strands import Agent
-from src.agents.config import AgentConfig
+### Validation Errors
 
-class MyAgent:
-    def __init__(self):
-        config = AgentConfig()
-        self.agent = Agent(
-            model=config.get_model(),
-            tools=[my_tool],
-            system_prompt="Your agent's purpose..."
-        )
-
-    def my_method(self, input):
-        response = self.agent("Your prompt here")
-        return {"result": response}
-```
-
-2. Create tools in `src/tools/`:
-```python
-from strands import tool
-
-@tool
-def my_tool(param: str) -> str:
-    """Tool description for the LLM."""
-    # Implementation
-    return result
-```
-
-3. Register in orchestrator as needed.
-
-### Adding New Modification Strategies
-
-Edit `src/utils/context_manager.py`:
-
-```python
-def select_modification_strategy(self, line_count: int, complexity: str) -> str:
-    # Add your custom strategy logic
-    if your_condition:
-        return "your_strategy"
-    ...
-```
-
-## Troubleshooting
+If validation finds missing tables:
+1. Review the error messages in the UI
+2. Either:
+   - Fix your mapping document and restart
+   - Check the "acknowledge" box to proceed anyway
 
 ### "Could not connect to Snowflake"
 
@@ -411,35 +406,14 @@ def select_modification_strategy(self, line_count: int, complexity: str) -> str:
 - Verify AWS credentials: `aws sts get-caller-identity`
 - Check region is `us-east-1`
 
-### "Discovery Agent method signature error"
-
-- The discovery agent's `discover_pipeline()` method takes no parameters
-- Uses a default query to explore the full pipeline
-
-### Generated procedure has syntax errors
-
-- The validator flags potential issues but doesn't auto-fix
-- Review the validation output and manually correct if needed
-- Consider adjusting the transformation logic in `procedure_modifier.py`
-
 ## Technology Stack
 
 - **AI/LLM**: Amazon Bedrock with Claude Sonnet 4
 - **Agent Framework**: AWS Strands Agents SDK
 - **Data Warehouse**: Snowflake
+- **Backend**: FastAPI + Uvicorn
+- **Frontend**: Streamlit
 - **Language**: Python 3.10+
-- **Authentication**: Snowflake key-pair, AWS IAM
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes with tests
-4. Submit a pull request
-
-## License
-
-MIT License - see LICENSE file for details.
 
 ## Related Documentation
 
@@ -447,3 +421,7 @@ MIT License - see LICENSE file for details.
 - [AWS Setup Guide](docs/AWS_SETUP.md) - Bedrock and credentials configuration
 - [Strands Agents SDK](https://strandsagents.com/) - Agent framework documentation
 - [Snowflake Docs](https://docs.snowflake.com/) - Snowflake reference
+
+## License
+
+MIT License - see LICENSE file for details.

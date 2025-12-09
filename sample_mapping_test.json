@@ -1,0 +1,193 @@
+{
+  "metadata": {
+    "change_id": "CR-TEST-001",
+    "requested_by": "QA Team",
+    "request_date": "2024-12-09",
+    "priority": "medium",
+    "description": "Add risk score column and fraud reason tracking",
+    "business_justification": "Enable enhanced fraud detection with detailed reason capture and numerical risk scoring for claims prioritization"
+  },
+
+  "columns": [
+    {
+      "column_name": "fraud_reason",
+      "operation": "ADD",
+      "data_type": "VARCHAR(500)",
+      "nullable": true,
+      "default_value": "NULL",
+      "description": "Detailed explanation of why the fraud flag was set. Captures rule name and context.",
+
+      "layer_lineage": {
+        "stage": {
+          "include": true,
+          "source_column": "fraud_reason",
+          "parsing_logic": "-- Direct mapping from source\nTRIM(fraud_reason) AS fraud_reason"
+        },
+        "domain": {
+          "include": true,
+          "transformation": "stg.fraud_reason",
+          "scd_tracking": false
+        },
+        "domain_enriched": {
+          "include": true,
+          "enrichment_source": null,
+          "join_condition": null,
+          "derived_columns": [
+            {
+              "name": "has_fraud_reason",
+              "expression": "CASE WHEN src.fraud_reason IS NOT NULL THEN TRUE ELSE FALSE END",
+              "description": "Boolean flag indicating fraud reason is documented"
+            }
+          ]
+        },
+        "product": {
+          "include_current_state": true,
+          "include_analytics": true,
+          "aggregation_logic": "SUM(CASE WHEN has_fraud_reason = TRUE THEN 1 ELSE 0 END) AS claims_with_fraud_reason"
+        }
+      },
+
+      "validation": {
+        "not_null_check": false,
+        "custom_rule": "-- If fraud_flag is TRUE, fraud_reason should be populated\nfraud_flag = FALSE OR fraud_reason IS NOT NULL"
+      },
+
+      "business_rules": [
+        {
+          "rule_name": "Require Fraud Reason",
+          "condition": "fraud_flag = TRUE AND fraud_reason IS NULL",
+          "action": "SET fraud_reason = 'Manual flag - reason not provided'",
+          "priority": 1
+        }
+      ]
+    },
+
+    {
+      "column_name": "risk_score",
+      "operation": "ADD",
+      "data_type": "NUMBER(5,2)",
+      "nullable": false,
+      "default_value": "0.00",
+      "description": "Numerical risk score from 0-100. Higher scores indicate higher risk claims requiring priority handling.",
+
+      "layer_lineage": {
+        "stage": {
+          "include": false,
+          "source_column": null,
+          "parsing_logic": "-- Not in STAGE - calculated in stored procedure"
+        },
+        "domain": {
+          "include": true,
+          "transformation": "-- Calculate risk score based on claim attributes\n(\n    -- Base score from claim amount (0-30 points)\n    LEAST(30, ROUND(stg.total_incurred / 5000, 2)) +\n    -- Fraud flag bonus (30 points)\n    CASE WHEN stg.fraud_flag = TRUE THEN 30 ELSE 0 END +\n    -- Litigation flag bonus (20 points)\n    CASE WHEN stg.litigation_flag = TRUE THEN 20 ELSE 0 END +\n    -- Late reporting penalty (0-10 points)\n    LEAST(10, DATEDIFF(DAY, stg.loss_date, stg.reported_date)) +\n    -- Prior claims factor (0-10 points based on customer history)\n    LEAST(10, COALESCE(prev.claim_count, 0) * 2)\n)",
+          "scd_tracking": false
+        },
+        "domain_enriched": {
+          "include": true,
+          "enrichment_source": null,
+          "join_condition": null,
+          "derived_columns": [
+            {
+              "name": "risk_level",
+              "expression": "CASE\n    WHEN src.risk_score >= 70 THEN 'Critical'\n    WHEN src.risk_score >= 50 THEN 'High'\n    WHEN src.risk_score >= 30 THEN 'Medium'\n    ELSE 'Low'\nEND",
+              "description": "Categorized risk level based on risk score"
+            },
+            {
+              "name": "requires_senior_review",
+              "expression": "CASE WHEN src.risk_score >= 70 THEN TRUE ELSE FALSE END",
+              "description": "Flag indicating claim needs senior adjuster review"
+            }
+          ]
+        },
+        "product": {
+          "include_current_state": true,
+          "include_analytics": true,
+          "aggregation_logic": "AVG(risk_score) AS avg_risk_score,\nMAX(risk_score) AS max_risk_score,\nSUM(CASE WHEN requires_senior_review = TRUE THEN 1 ELSE 0 END) AS claims_requiring_senior_review"
+        }
+      },
+
+      "validation": {
+        "not_null_check": true,
+        "range_check": {
+          "min": 0,
+          "max": 100
+        }
+      },
+
+      "business_rules": [
+        {
+          "rule_name": "High Risk Auto-Escalation",
+          "condition": "risk_score >= 70",
+          "action": "SET examiner_id = (SELECT examiner_id FROM REF.EXAMINERS WHERE is_senior = TRUE AND status = 'Active' ORDER BY current_caseload ASC LIMIT 1)",
+          "priority": 1
+        },
+        {
+          "rule_name": "Medium Risk Documentation",
+          "condition": "risk_score >= 50 AND risk_score < 70",
+          "action": "Add claim to daily review queue",
+          "priority": 2
+        }
+      ]
+    }
+  ],
+
+  "implementation": {
+    "ddl_changes": {
+      "stage_tables": [
+        "ALTER TABLE STAGE.CLAIMS ADD COLUMN fraud_reason VARCHAR(500);",
+        "COMMENT ON COLUMN STAGE.CLAIMS.fraud_reason IS 'Detailed fraud detection reason';"
+      ],
+      "domain_tables": [
+        "ALTER TABLE DOMAIN.CLAIMS ADD COLUMN fraud_reason VARCHAR(500);",
+        "ALTER TABLE DOMAIN.CLAIMS ADD COLUMN risk_score NUMBER(5,2) DEFAULT 0.00 NOT NULL;",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN fraud_reason VARCHAR(500);",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN has_fraud_reason BOOLEAN DEFAULT FALSE;",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN risk_score NUMBER(5,2) DEFAULT 0.00;",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN risk_level VARCHAR(20);",
+        "ALTER TABLE DOMAIN.CLAIMS_ENRICHED ADD COLUMN requires_senior_review BOOLEAN DEFAULT FALSE;"
+      ],
+      "product_tables": [
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN fraud_reason VARCHAR(500);",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN risk_score NUMBER(5,2);",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN risk_level VARCHAR(20);",
+        "ALTER TABLE PRODUCT.CLAIMS_CURRENT_STATE ADD COLUMN requires_senior_review BOOLEAN;",
+        "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS ADD COLUMN claims_with_fraud_reason NUMBER DEFAULT 0;",
+        "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS ADD COLUMN avg_risk_score NUMBER(5,2);",
+        "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS ADD COLUMN max_risk_score NUMBER(5,2);",
+        "ALTER TABLE PRODUCT.CLAIMS_ANALYTICS ADD COLUMN claims_requiring_senior_review NUMBER DEFAULT 0;"
+      ]
+    },
+    "migration_strategy": {
+      "backfill_required": true,
+      "backfill_sql": [
+        "-- Backfill risk_score for existing claims",
+        "UPDATE DOMAIN.CLAIMS dc",
+        "SET risk_score = (",
+        "    LEAST(30, ROUND(dc.total_incurred / 5000, 2)) +",
+        "    CASE WHEN dc.fraud_flag = TRUE THEN 30 ELSE 0 END +",
+        "    CASE WHEN dc.litigation_flag = TRUE THEN 20 ELSE 0 END +",
+        "    LEAST(10, DATEDIFF(DAY, dc.loss_date, dc.reported_date))",
+        ")",
+        "WHERE dc.risk_score = 0 OR dc.risk_score IS NULL;"
+      ],
+      "deployment_order": [
+        "1. Run DDL for STAGE.CLAIMS",
+        "2. Run DDL for DOMAIN tables",
+        "3. Run DDL for PRODUCT tables",
+        "4. Run backfill for risk_score",
+        "5. Update SP_PROCESS_CLAIMS",
+        "6. Test with sample data"
+      ]
+    }
+  },
+
+  "testing": {
+    "unit_tests": [
+      {
+        "test_name": "Risk Score Calculation",
+        "description": "Verify risk score is correctly calculated",
+        "test_sql": "SELECT risk_score FROM DOMAIN.CLAIMS WHERE claim_id = [test_id];",
+        "expected_result": "Score between 0 and 100"
+      }
+    ]
+  }
+}

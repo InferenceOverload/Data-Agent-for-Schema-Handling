@@ -1,4 +1,13 @@
-"""Validator Agent that verifies generated code correctness before deployment."""
+"""
+Validator Agent - Validates requirements and generated code.
+
+This agent performs TWO types of validation:
+1. PRE-VALIDATION: Before code generation, verify that referenced objects exist
+2. POST-VALIDATION: After code generation, verify syntax and semantics
+
+The pre-validation ensures we don't generate code for non-existent tables,
+and the post-validation ensures the generated code is correct.
+"""
 
 import json
 import os
@@ -13,15 +22,23 @@ sys.path.insert(0, str(project_root))
 from strands import Agent
 from strands.models import BedrockModel
 from src.tools.validation_tools import VALIDATION_TOOLS
+from src.tools.pre_validation_tools import PRE_VALIDATION_TOOLS
 from src.tools.snowflake_tools import (
     get_object_ddl,
     discover_all_tables,
     query_snowflake_metadata
 )
 
+from src.models.agent_contracts import (
+    ValidationResult,
+    ValidationCheckResult,
+    ValidationStatus,
+    AlignmentResult,
+)
+
 
 class ValidatorAgent:
-    """Agent that validates generated SQL code before deployment."""
+    """Agent that validates requirements before code generation and code after generation."""
 
     def __init__(self):
         """Initialize the Validator Agent."""
@@ -31,47 +48,59 @@ class ValidatorAgent:
             temperature=0.1,  # Low temperature for consistent validation
         )
 
-        self.system_prompt = """You are an expert SQL validator specializing in Snowflake code review.
+        self.system_prompt = """You are an expert Snowflake validator for a Data Engineering automation system.
 
-Your job is to verify that generated SQL code is correct, safe, and ready for deployment.
+You perform TWO types of validation:
 
-AVAILABLE TOOLS:
-- validate_sql_syntax: Check if SQL is syntactically valid
-- check_table_exists: Verify a table exists in Snowflake
-- check_column_exists: Verify a column exists in a table
+1. PRE-VALIDATION (before code generation):
+   - Verify source tables exist
+   - Verify target tables exist (for ALTER operations)
+   - Verify reference tables exist (for FK relationships)
+   - Verify required columns exist
+   - Verify procedures and tasks exist (for modifications)
+
+2. POST-VALIDATION (after code generation):
+   - Validate SQL syntax
+   - Check semantic correctness
+   - Verify dependencies
+   - Generate test cases
+
+AVAILABLE TOOLS FOR PRE-VALIDATION:
+- validate_table_exists: Check if a table exists
+- validate_columns_exist: Check if columns exist in a table
+- validate_procedure_exists: Check if a procedure exists
+- validate_task_exists: Check if a task exists
+- validate_stream_exists: Check if a stream exists
+- validate_schema_exists: Check if a schema exists
+- validate_reference_table: Validate reference table for FK
+- batch_validate_tables: Validate multiple tables at once
+
+AVAILABLE TOOLS FOR POST-VALIDATION:
+- validate_sql_syntax: Check SQL syntax
+- check_table_exists: Verify table existence
+- check_column_exists: Verify column existence
 - compare_code_diff: Compare original vs modified code
-- extract_new_columns_from_alter: Parse ALTER TABLE statements
+- extract_new_columns_from_alter: Parse ALTER statements
 - verify_foreign_key_target: Validate FK relationships
 - validate_column_type_compatibility: Check type compatibility
-- generate_test_case: Create test SQL for validation
-- get_object_ddl: Get current DDL from Snowflake
-- discover_all_tables: List all tables
-- query_snowflake_metadata: Query Snowflake metadata
-
-VALIDATION CHECKLIST:
-1. SYNTAX: All SQL must be syntactically valid
-2. SEMANTICS: Table/column references must exist or be created in proper order
-3. DEPENDENCIES: FK targets must exist, JOIN columns must match types
-4. SAFETY: No destructive operations without explicit confirmation
-5. CONSISTENCY: Changes must be applied consistently across all layers
+- generate_test_case: Create validation test SQL
 
 SEVERITY LEVELS:
-- ERROR: Must be fixed before deployment (blocks execution)
-- WARNING: Should be reviewed (may cause issues)
-- INFO: Informational note (best practice suggestions)
+- ERROR: Must be fixed (blocks execution)
+- WARNING: Should be reviewed
+- INFO: Informational note
 
 OUTPUT FORMAT:
-Always provide a structured validation report with:
+Always provide structured results with:
 - Overall status (PASS/FAIL/WARN)
-- List of issues by severity
-- Specific line numbers where applicable
-- Recommended fixes
+- List of checks performed
+- Issues found by severity
+- Recommendations
 
-Be thorough but practical. Focus on issues that could cause runtime errors or data problems.
-"""
+Be thorough but practical. Focus on issues that could cause runtime errors."""
 
-        # Combine validation tools with needed Snowflake tools
-        all_tools = VALIDATION_TOOLS + [
+        # Combine all tools
+        all_tools = PRE_VALIDATION_TOOLS + VALIDATION_TOOLS + [
             get_object_ddl,
             discover_all_tables,
             query_snowflake_metadata
@@ -82,6 +111,208 @@ Be thorough but practical. Focus on issues that could cause runtime errors or da
             tools=all_tools,
             system_prompt=self.system_prompt
         )
+
+    # =========================================================================
+    # PRE-VALIDATION METHODS (Before Code Generation)
+    # =========================================================================
+
+    def pre_validate(self, alignment_result: AlignmentResult) -> ValidationResult:
+        """
+        Perform pre-validation before code generation.
+
+        This validates that all referenced objects exist in Snowflake.
+
+        Args:
+            alignment_result: Result from Alignment Agent
+
+        Returns:
+            ValidationResult with pre-validation checks
+        """
+        print("\n" + "=" * 70)
+        print("PRE-VALIDATION - Verifying Referenced Objects")
+        print("=" * 70)
+
+        result = ValidationResult(
+            success=True,
+            status=ValidationStatus.PASSED,
+            can_proceed=True
+        )
+
+        # Build list of objects to validate
+        tables_to_check = []
+        ref_tables_to_check = []
+        procedures_to_check = []
+
+        # Target tables (tables being modified)
+        for target in alignment_result.target_products:
+            tables_to_check.append(target.full_name)
+
+        # Reference tables (for FK relationships)
+        ref_tables_to_check.extend(alignment_result.reference_tables_needed)
+
+        # Procedures to modify
+        procedures_to_check.extend(alignment_result.required_procedures)
+
+        # Build validation query
+        validation_items = []
+
+        if tables_to_check:
+            validation_items.append(f"TARGET TABLES: {', '.join(tables_to_check)}")
+
+        if ref_tables_to_check:
+            validation_items.append(f"REFERENCE TABLES: {', '.join(ref_tables_to_check)}")
+
+        if procedures_to_check:
+            validation_items.append(f"PROCEDURES: {', '.join(procedures_to_check)}")
+
+        if not validation_items:
+            print("  No objects to validate")
+            result.warnings.append("No objects specified for validation")
+            return result
+
+        query = f"""Perform pre-validation for these objects:
+
+{chr(10).join(validation_items)}
+
+VALIDATION STEPS:
+1. For each target table, use validate_table_exists to verify it exists
+2. For each reference table, use validate_reference_table to verify FK targets
+3. For each procedure, use validate_procedure_exists to verify it exists
+
+Report findings as:
+- PASS: Object exists and is ready
+- FAIL: Object does not exist (blocking)
+- WARN: Object exists but has issues
+
+Provide specific recommendations for any failures."""
+
+        print(f"\n  Validating {len(tables_to_check)} tables, {len(ref_tables_to_check)} reference tables, {len(procedures_to_check)} procedures...")
+
+        response = self.agent(query)
+
+        # Parse response and update result
+        response_text = str(response)
+
+        # Count checks
+        result.total_checks = len(tables_to_check) + len(ref_tables_to_check) + len(procedures_to_check)
+
+        # Analyze response for failures
+        if "FAIL" in response_text.upper() or "DOES NOT EXIST" in response_text.upper():
+            result.status = ValidationStatus.FAILED
+            result.can_proceed = False
+            result.success = False
+
+            # Try to extract missing objects
+            for table in tables_to_check:
+                if table.upper() in response_text.upper() and "NOT EXIST" in response_text.upper():
+                    result.tables_missing.append(table)
+                else:
+                    result.tables_validated.append(table)
+
+            for ref in ref_tables_to_check:
+                if ref.upper() in response_text.upper() and "NOT EXIST" in response_text.upper():
+                    result.ref_tables_missing.append(ref)
+                else:
+                    result.ref_tables_validated.append(ref)
+
+        elif "WARN" in response_text.upper():
+            result.status = ValidationStatus.WARNING
+            result.can_proceed = True
+            result.tables_validated = tables_to_check
+            result.ref_tables_validated = ref_tables_to_check
+        else:
+            result.status = ValidationStatus.PASSED
+            result.tables_validated = tables_to_check
+            result.ref_tables_validated = ref_tables_to_check
+
+        result.passed_checks = len(result.tables_validated) + len(result.ref_tables_validated)
+        result.failed_checks = len(result.tables_missing) + len(result.ref_tables_missing)
+
+        # Add check results
+        for table in result.tables_validated:
+            result.checks.append(ValidationCheckResult(
+                check_name=f"Table exists: {table}",
+                status=ValidationStatus.PASSED,
+                message=f"Table {table} exists"
+            ))
+
+        for table in result.tables_missing:
+            result.checks.append(ValidationCheckResult(
+                check_name=f"Table exists: {table}",
+                status=ValidationStatus.FAILED,
+                message=f"Table {table} does not exist"
+            ))
+            result.errors.append(f"Table {table} does not exist")
+
+        print(f"\n  Pre-validation completed:")
+        print(f"    Status: {result.status.value}")
+        print(f"    Checks: {result.passed_checks}/{result.total_checks} passed")
+        print(f"    Can proceed: {result.can_proceed}")
+
+        return result
+
+    def validate_source_tables(self, table_names: List[str]) -> Dict[str, Any]:
+        """
+        Validate that source tables exist.
+
+        Args:
+            table_names: List of table names to validate
+
+        Returns:
+            Validation results
+        """
+        tables_str = ','.join(table_names)
+
+        query = f"""Validate these source tables exist using batch_validate_tables:
+
+TABLES: {tables_str}
+
+For each table:
+1. Check if it exists
+2. Get column count
+3. Report any issues"""
+
+        print(f"\n  Validating {len(table_names)} source tables...")
+
+        response = self.agent(query)
+
+        return {
+            "tables_checked": table_names,
+            "result": str(response)
+        }
+
+    def validate_reference_tables(self, ref_tables: List[str]) -> Dict[str, Any]:
+        """
+        Validate reference tables for FK relationships.
+
+        Args:
+            ref_tables: List of reference table names
+
+        Returns:
+            Validation results
+        """
+        query = f"""Validate these reference tables for FK relationships:
+
+REFERENCE TABLES: {', '.join(ref_tables)}
+
+For each table, use validate_reference_table to check:
+1. Table exists
+2. Has standard ID/key columns for FK relationships
+
+Report any missing tables as ERRORS."""
+
+        print(f"\n  Validating {len(ref_tables)} reference tables...")
+
+        response = self.agent(query)
+
+        return {
+            "ref_tables_checked": ref_tables,
+            "result": str(response)
+        }
+
+    # =========================================================================
+    # POST-VALIDATION METHODS (After Code Generation)
+    # =========================================================================
 
     def validate_syntax_all_files(self, files: Dict[str, str]) -> Dict[str, Any]:
         """
@@ -103,7 +334,6 @@ FILES TO VALIDATE:
 FILE CONTENTS:
 """
         for name, content in files.items():
-            # Truncate very long files for the prompt
             preview = content[:2000] + "..." if len(content) > 2000 else content
             query += f"\n\n=== {name} ===\n{preview}"
 
@@ -116,11 +346,10 @@ For each file:
 
 Provide a summary with overall status (PASS/FAIL) and details for each file."""
 
+        print("\n" + "=" * 70)
+        print("POST-VALIDATION - Syntax Check")
         print("=" * 70)
-        print("VALIDATOR - Syntax Validation")
-        print("=" * 70)
-        print(f"\nValidating {len(files)} files...")
-        print("-" * 70)
+        print(f"\n  Validating {len(files)} files...")
 
         response = self.agent(query)
 
@@ -162,10 +391,9 @@ VALIDATE:
 For each issue found, categorize as ERROR, WARNING, or INFO.
 Provide specific recommendations for fixes."""
 
+        print("\n" + "=" * 70)
+        print("POST-VALIDATION - Semantic Check")
         print("=" * 70)
-        print("VALIDATOR - Semantic Validation")
-        print("=" * 70)
-        print("-" * 70)
 
         response = self.agent(query)
 
@@ -197,19 +425,16 @@ NEW COLUMNS:
 
 VALIDATE:
 1. Extract columns from ALTER statements using extract_new_columns_from_alter
-2. For any FK columns (like assigned_investigator_id), use verify_foreign_key_target to check the target exists
+2. For any FK columns, use verify_foreign_key_target to check the target exists
 3. Check that tables being modified exist using check_table_exists
 4. Verify column types are appropriate
 
 If any FK targets don't exist, this is a blocking ERROR.
-If tables don't exist, this is a blocking ERROR.
-
 Provide clear deployment order recommendations."""
 
+        print("\n" + "=" * 70)
+        print("POST-VALIDATION - Dependencies")
         print("=" * 70)
-        print("VALIDATOR - Dependency Validation")
-        print("=" * 70)
-        print("-" * 70)
 
         response = self.agent(query)
 
@@ -256,10 +481,9 @@ Report any breaking changes as ERRORS.
 Report potential issues as WARNINGS.
 Note improvements as INFO."""
 
+        print("\n" + "=" * 70)
+        print(f"POST-VALIDATION - Backward Compatibility: {object_name}")
         print("=" * 70)
-        print(f"VALIDATOR - Backward Compatibility: {object_name}")
-        print("=" * 70)
-        print("-" * 70)
 
         response = self.agent(query)
 
@@ -304,10 +528,9 @@ Also create integration test suggestions for:
 
 Output all test SQL that can be run after deployment."""
 
+        print("\n" + "=" * 70)
+        print("POST-VALIDATION - Generate Test Cases")
         print("=" * 70)
-        print("VALIDATOR - Generate Test Cases")
-        print("=" * 70)
-        print("-" * 70)
 
         response = self.agent(query)
 
@@ -388,7 +611,6 @@ Be concise but complete."""
         overall_response = self.agent(overall_query)
         results["overall_assessment"] = str(overall_response)
 
-        # Summary
         print("\n" + "=" * 70)
         print("VALIDATION COMPLETE")
         print("=" * 70)

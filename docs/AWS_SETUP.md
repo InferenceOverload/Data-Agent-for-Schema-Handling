@@ -1,6 +1,6 @@
 # AWS Bedrock Setup Guide
 
-This guide walks you through setting up AWS credentials and enabling Amazon Bedrock model access for the DE Agent Demo using Strands Agents.
+This guide walks you through setting up AWS credentials and enabling Amazon Bedrock model access for the DE Agent using Strands Agents SDK.
 
 ---
 
@@ -11,6 +11,28 @@ This guide walks you through setting up AWS credentials and enabling Amazon Bedr
   - Create IAM users/access keys
 - Python 3.10+ installed
 - Virtual environment activated
+
+---
+
+## Quick Setup
+
+If you're already familiar with AWS, here's the quick path:
+
+```bash
+# 1. Configure AWS CLI
+aws configure
+# Enter: Access Key, Secret Key, Region: us-east-1
+
+# 2. Enable Bedrock model access in AWS Console
+# Go to: Bedrock Console → Model access → Request access to Claude models
+
+# 3. Verify setup
+aws sts get-caller-identity
+python tests/test_bedrock_connection.py
+
+# 4. Start the application
+python start.py
+```
 
 ---
 
@@ -269,6 +291,21 @@ BEDROCK_MODEL_ID=us.anthropic.claude-sonnet-4-20250514-v1:0
 
 ---
 
+## Step 7: Start the Application
+
+Once AWS is configured, start the DE Agent:
+
+```bash
+python start.py
+```
+
+This will:
+1. Start the FastAPI backend on port 8000
+2. Start the Streamlit UI on port 8501
+3. Open your browser to the Web UI
+
+---
+
 ## Troubleshooting
 
 ### Error: "Could not connect to the endpoint URL"
@@ -373,17 +410,16 @@ aws bedrock list-foundation-models \
 
 Once setup is complete:
 
-1. Run the Bedrock connection test:
+1. Start the Web UI:
    ```bash
-   python tests/test_bedrock_connection.py
+   python start.py
    ```
 
-2. Start building with Strands Agents:
-   ```bash
-   python src/agent_demo.py
-   ```
+2. Open your browser to http://localhost:8501
 
-3. Review the [Strands Agents documentation](https://strandsagents.com/docs/)
+3. Upload a mapping document or use the sample file
+
+4. Review the [README](../README.md) for detailed usage instructions
 
 ---
 
@@ -392,3 +428,4 @@ Once setup is complete:
 - [AWS Bedrock User Guide](https://docs.aws.amazon.com/bedrock/latest/userguide/)
 - [Strands Agents SDK](https://strandsagents.com/)
 - [Boto3 Bedrock Client](https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/bedrock-runtime.html)
+- [Architecture Documentation](./ARCHITECTURE.md)
